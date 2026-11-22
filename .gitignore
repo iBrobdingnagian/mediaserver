@@ -1,0 +1,13 @@
+# Never commit real configuration, keys or VPN files.
+.env
+*.env
+!.env.example
+secrets.yml
+secrets/
+vpn/
+*.ovpn
+config/
+*.tar.gz
+*.log
+nginx-out/
+__pycache__/

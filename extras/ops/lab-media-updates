@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""lab-media-updates: which mediaserver container images have a newer version in their registry (2026-11-22). Daily, read-only.
+
+It never pulls and never touches a container: for every running container of the compose project 'mediaserver' it asks the registry for the digest
+of the image tag (a HEAD request, anonymous token, no pull, does not count against Docker Hub's limit) and compares it with the digests the local
+image came from. Pulling would move the local tag, so a later plain 'compose up -d' (or a stack manager's redeploy) would upgrade silently and skip the
+backup/verify/rollback of scripts/update-stack.sh. Update with that script.
+Textfile metrics for Prometheus (lab_media_updates.prom):
+  lab_media_updates_available{service}      1 = newer image exists, 0 = up to date, -1 = could not tell
+  lab_media_updates_total                   how many services have a newer image
+  lab_media_updates_oldest_age_seconds      how long the longest-waiting update has been known (0 when none)
+  lab_media_updates_success                 1 when every service got a conclusive answer
+  lab_media_updates_success_timestamp_seconds   last run with success 1
+Nothing but image names (public) and digests is read or written; no address, token or key reaches the metrics.
+"""
+import json, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+
+ENV = os.environ.get
+PROJECT = ENV("LAB_MEDIA_UPDATES_PROJECT", "mediaserver")
+METRICS = ENV("LAB_MEDIA_UPDATES_METRICS", "/var/lib/prometheus/node-exporter/lab_media_updates.prom")
+STATE = ENV("LAB_MEDIA_UPDATES_STATE", "/var/lib/lab-media-updates/state.json")
+BUDGET = float(ENV("LAB_MEDIA_UPDATES_BUDGET", "150"))
+ACCEPT = ", ".join(["application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json",
+                    "application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"])
+DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def parse_ref(ref):
+    """'lscr.io/linuxserver/radarr:latest' -> (registry host, repo, tag). Digest-pinned refs return tag None."""
+    if "@" in ref: return None
+    name, _, tag = ref.rpartition(":") if ":" in ref.rsplit("/", 1)[-1] else (ref, "", "latest")
+    parts = name.split("/")
+    if len(parts) == 1: host, repo = "registry-1.docker.io", "library/" + parts[0]
+    elif "." in parts[0] or ":" in parts[0] or parts[0] == "localhost": host, repo = parts[0], "/".join(parts[1:])
+    else: host, repo = "registry-1.docker.io", name
+    if host in ("docker.io", "index.docker.io"): host = "registry-1.docker.io"
+    return host, repo, tag or "latest"
+
+
+def registry_digest(host, repo, tag, timeout=10):
+    """HEAD the manifest; follow a Bearer challenge once. Returns the digest string or raises."""
+    url = "https://%s/v2/%s/manifests/%s" % (host, repo, urllib.parse.quote(tag))
+    headers = {"Accept": ACCEPT, "User-Agent": "lab-media-updates"}
+    for attempt in (0, 1):
+        req = urllib.request.Request(url, method="HEAD", headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                d = r.headers.get("Docker-Content-Digest", "")
+                if not DIGEST.match(d): raise ValueError("no digest")
+                return d
+        except urllib.error.HTTPError as e:
+            if e.code != 401 or attempt == 1: raise
+            ch = e.headers.get("WWW-Authenticate", "")
+            m = dict(re.findall(r'(\w+)="([^"]*)"', ch))
+            if "realm" not in m or not m["realm"].startswith("https://"): raise
+            q = {"service": m.get("service", ""), "scope": m.get("scope") or "repository:%s:pull" % repo}
+            with urllib.request.urlopen(urllib.request.Request(m["realm"] + "?" + urllib.parse.urlencode(q), headers={"User-Agent": "lab-media-updates"}), timeout=timeout) as t:
+                tok = json.load(t).get("token") or ""
+            if not tok: raise ValueError("no token")
+            headers = dict(headers, Authorization="Bearer " + tok)
+
+
+def docker_json(*args):
+    return subprocess.run(["docker", *args], capture_output=True, text=True, timeout=30, check=True).stdout
+
+
+def running_images():
+    """[(service, image ref, [local digests])] for the compose project."""
+    names = docker_json("ps", "--filter", "label=com.docker.compose.project=" + PROJECT, "--format", "{{.Names}}").split()
+    out = []
+    for n in sorted(names):
+        ref, img = docker_json("inspect", n, "--format", "{{.Config.Image}} {{.Image}}").split()
+        try: digs = json.loads(docker_json("image", "inspect", img, "--format", "{{json .RepoDigests}}")) or []
+        except Exception: digs = []
+        out.append((n, ref, [d.split("@", 1)[1] for d in digs if "@" in d]))
+    return out
+
+
+def evaluate(items, now, state, fetch=registry_digest, budget=BUDGET):
+    """Pure core. Returns (results {service: 1/0/-1}, new state)."""
+    deadline = time.time() + budget
+    res, first = {}, dict(state.get("first_seen", {}))
+    for svc, ref, local in items:
+        if "@" in ref and not ref.startswith("sha256:"): res[svc] = 0; continue      # pinned by digest on purpose: it cannot be "outdated"
+        p = None if ref.startswith("sha256:") else parse_ref(ref)                  # a bare image id (after an old-style rollback): cannot be looked up
+        if not p or not local or time.time() > deadline: res[svc] = -1; continue
+        try: remote = fetch(*p)
+        except Exception: res[svc] = -1; continue
+        res[svc] = 0 if remote in local else 1
+    for svc, v in res.items():
+        if v == 1: first.setdefault(svc, int(now))
+        elif v == 0: first.pop(svc, None)                 # -1 keeps whatever we knew
+    for svc in list(first):
+        if svc not in res: first.pop(svc)
+    return res, {"first_seen": first}
+
+
+def render(res, first, now, ok, last_ok_ts):
+    waiting = [s for s, v in res.items() if v == 1]
+    # a service we could not check today keeps the clock it already had: one registry hiccup must not clear (and later re-fire) the 7-day alert
+    oldest = max([int(now) - t for s, t in first.items() if res.get(s, -1) != 0], default=0)      # absent from today's answer counts as unknown
+    lines = ["# HELP lab_media_updates_available 1 = a newer image exists in the registry, 0 = up to date, -1 = could not tell.",
+             "# TYPE lab_media_updates_available gauge"]
+    lines += ['lab_media_updates_available{service="%s"} %d' % (s, v) for s, v in sorted(res.items())]
+    lines += ["# TYPE lab_media_updates_total gauge", "lab_media_updates_total %d" % len(waiting),
+              "# TYPE lab_media_updates_oldest_age_seconds gauge", "lab_media_updates_oldest_age_seconds %d" % oldest,
+              "# TYPE lab_media_updates_success gauge", "lab_media_updates_success %d" % (1 if ok else 0),
+              "# TYPE lab_media_updates_success_timestamp_seconds gauge", "lab_media_updates_success_timestamp_seconds %d" % last_ok_ts]
+    return "\n".join(lines) + "\n"
+
+
+def main():
+    os.umask(0o022)
+    try:
+        with open(STATE) as f: state = json.load(f)
+    except Exception: state = {}
+    now = time.time()
+    try:
+        items = running_images()
+    except Exception:
+        items = []
+    if items:
+        res, st = evaluate(items, now, state)
+    else:                                                  # docker did not answer: keep what we knew (first_seen clocks) and report a failed run
+        res, st = {}, {"first_seen": dict(state.get("first_seen", {}))}
+    ok = bool(res) and all(v != -1 for v in res.values())
+    st["last_ok"] = int(now) if ok else int(state.get("last_ok", 0))
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f: json.dump(st, f)
+    os.replace(tmp, STATE)
+    text = render(res, st["first_seen"], now, ok, st["last_ok"])
+    tmp = METRICS + ".tmp"
+    with open(tmp, "w") as f: f.write(text)
+    os.chmod(tmp, 0o644); os.replace(tmp, METRICS)
+    waiting = sorted(s for s, v in res.items() if v == 1)
+    print("services: %d, newer image: %s, unknown: %d" % (len(res), ", ".join(waiting) or "none", sum(1 for v in res.values() if v == -1)))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

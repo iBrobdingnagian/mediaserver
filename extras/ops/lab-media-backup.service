@@ -1,0 +1,22 @@
+[Unit]
+Description=Mediaserver settings backup (config folders, consistent database snapshots, compose + env) on the server
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/lab-media-backup
+Nice=15
+IOSchedulingClass=idle
+MemoryMax=300M
+TimeoutStartSec=900
+UMask=0077
+StateDirectory=lab-media-backup
+# 0711: the snapshot step runs as the media user and must reach its own 0700 staging folder inside; the state file holds only a timestamp
+StateDirectoryMode=0711
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+# The config folder must be writable for the snapshot step: SQLite needs to open the -shm file of a live WAL database read-write
+# (the snapshot only reads pages; nothing is written to the databases).
+ReadWritePaths=/var/backups /var/lib/prometheus/node-exporter /srv/mediaserver/config

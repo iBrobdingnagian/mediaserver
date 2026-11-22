@@ -1,0 +1,18 @@
+[Unit]
+Description=Mediaserver: which container images have a newer version (read-only, no pull)
+After=docker.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/lab-media-updates
+Nice=15
+IOSchedulingClass=idle
+MemoryMax=100M
+TimeoutStartSec=200
+StateDirectory=lab-media-updates
+StateDirectoryMode=0700
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadWritePaths=/var/lib/prometheus/node-exporter

@@ -1,0 +1,238 @@
+# mediaserver: Plex + Radarr + Sonarr + Prowlarr + Bazarr + Seerr + Tautulli + qBittorrent (behind a VPN) + SABnzbd + Unpackerr + FlareSolverr.
+# Every web UI listens on 127.0.0.1 only; put a reverse proxy in front (scripts/nginx-vhosts.sh generates one vhost per app). Plex 32400 is also
+# opened on the LAN address for direct play (TVs, Chromecast). Variables: see .env.example. Every variable has a default, so an empty
+# environment renders a working stack. Ports, the bind address and container names are NOT variables on purpose: the proxy, the update script and the
+# optional monitoring all refer to them.
+#
+# One /data tree so Radarr/Sonarr can hard-link instead of copy (TRaSH layout):
+#   ${MEDIA_ROOT}/torrents  ${MEDIA_ROOT}/usenet  ${MEDIA_ROOT}/media/movies  ${MEDIA_ROOT}/media/tv
+# Inside every container this is /data. Move the library later by changing MEDIA_ROOT only.
+
+name: mediaserver   # compose project name (otherwise it is taken from the folder name)
+
+# Log rotation for every container (Docker's default json-file driver never rotates). Size and count are variables.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: ${LOG_MAX_SIZE:-10m}
+    max-file: "${LOG_MAX_FILE:-3}"
+
+x-common: &common
+  restart: ${RESTART_POLICY:-unless-stopped}
+  security_opt:
+    - no-new-privileges:true
+  environment: &common-env
+    TZ: ${TZ:-UTC}
+    PUID: ${PUID:-1000}
+    PGID: ${PGID:-1000}
+
+services:
+  # ---- VPN + torrent client -------------------------------------------------------------------
+  # qBittorrent shares gluetun's network, so its Web UI is published by gluetun's labels.
+  gluetun:
+    image: ${GLUETUN_IMAGE:-qmcgaw/gluetun:v3}
+    container_name: gluetun
+    logging: *logging
+    restart: ${RESTART_POLICY:-unless-stopped}
+    ports:
+      - 127.0.0.1:8085:8080   # qBittorrent Web UI (published here because qbittorrent shares this network)
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      TZ: ${TZ:-UTC}
+      # Custom OpenVPN: your provider's .ovpn file (mounted below) plus the user name and password as secrets.
+      VPN_SERVICE_PROVIDER: ${VPN_SERVICE_PROVIDER:-custom}
+      VPN_TYPE: ${VPN_TYPE:-openvpn}
+      OPENVPN_CUSTOM_CONFIG: /gluetun/client.ovpn   # fixed path inside the container; the host file is VPN_CONFIG_FILE
+      # Replies to the LAN bypass the tunnel so the web UIs stay reachable; everything else goes through it (kill switch).
+      FIREWALL_OUTBOUND_SUBNETS: ${LAN_SUBNET:-192.168.1.0/24}
+      FIREWALL_INPUT_PORTS: "8080"   # qBittorrent UI, in from the local docker network
+      # Missing VPN files make gluetun fail to start, so qbittorrent never starts without the tunnel.
+    secrets:
+      - openvpn_user
+      - openvpn_password
+    volumes:
+      - ${VPN_DIR:-/srv/mediaserver/vpn}/${VPN_CONFIG_FILE:-client.ovpn}:/gluetun/client.ovpn:ro
+
+  qbittorrent:
+    <<: *common
+    image: ${QBITTORRENT_IMAGE:-lscr.io/linuxserver/qbittorrent:latest}
+    container_name: qbittorrent
+    logging: *logging
+    network_mode: service:gluetun
+    depends_on:
+      gluetun:
+        condition: service_healthy
+        restart: true   # recreate/restart qbittorrent when gluetun is restarted through compose
+    environment:
+      <<: *common-env
+      WEBUI_PORT: "8080"
+    volumes:
+      - ${CONFIG_ROOT:-/srv/mediaserver/config}/qbittorrent:/config
+      - ${MEDIA_ROOT:-/srv/media}/torrents:/data/torrents
+    mem_limit: ${MEM_QBITTORRENT:-1g}
+
+  # ---- Usenet ---------------------------------------------------------------------------------
+  sabnzbd:
+    <<: *common
+    image: ${SABNZBD_IMAGE:-lscr.io/linuxserver/sabnzbd:latest}
+    container_name: sabnzbd
+    logging: *logging
+    ports:
+      - 127.0.0.1:8086:8080
+    volumes:
+      - ${CONFIG_ROOT:-/srv/mediaserver/config}/sabnzbd:/config
+      - ${MEDIA_ROOT:-/srv/media}/usenet:/data/usenet
+    mem_limit: ${MEM_SABNZBD:-512m}
+
+  # ---- Indexers -------------------------------------------------------------------------------
+  prowlarr:
+    <<: *common
+    image: ${PROWLARR_IMAGE:-lscr.io/linuxserver/prowlarr:latest}
+    container_name: prowlarr
+    logging: *logging
+    ports:
+      - 127.0.0.1:9696:9696
+    volumes:
+      - ${CONFIG_ROOT:-/srv/mediaserver/config}/prowlarr:/config
+    mem_limit: ${MEM_PROWLARR:-384m}
+
+  flaresolverr:
+    image: ${FLARESOLVERR_IMAGE:-ghcr.io/flaresolverr/flaresolverr:latest}
+    container_name: flaresolverr
+    logging: *logging
+    restart: ${RESTART_POLICY:-unless-stopped}
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      TZ: ${TZ:-UTC}
+      LOG_LEVEL: ${FLARESOLVERR_LOG_LEVEL:-info}
+    mem_limit: ${MEM_FLARESOLVERR:-512m}
+    # Internal only: Prowlarr uses http://flaresolverr:8191
+
+  # ---- Library managers -----------------------------------------------------------------------
+  radarr:
+    <<: *common
+    image: ${RADARR_IMAGE:-lscr.io/linuxserver/radarr:latest}
+    container_name: radarr
+    logging: *logging
+    ports:
+      - 127.0.0.1:7878:7878
+    volumes:
+      - ${CONFIG_ROOT:-/srv/mediaserver/config}/radarr:/config
+      - ${MEDIA_ROOT:-/srv/media}:/data
+    mem_limit: ${MEM_RADARR:-768m}
+
+  sonarr:
+    <<: *common
+    image: ${SONARR_IMAGE:-lscr.io/linuxserver/sonarr:latest}
+    container_name: sonarr
+    logging: *logging
+    ports:
+      - 127.0.0.1:8989:8989
+    volumes:
+      - ${CONFIG_ROOT:-/srv/mediaserver/config}/sonarr:/config
+      - ${MEDIA_ROOT:-/srv/media}:/data
+    mem_limit: ${MEM_SONARR:-768m}
+
+  bazarr:
+    <<: *common
+    image: ${BAZARR_IMAGE:-lscr.io/linuxserver/bazarr:latest}
+    container_name: bazarr
+    logging: *logging
+    ports:
+      - 127.0.0.1:6767:6767
+    volumes:
+      - ${CONFIG_ROOT:-/srv/mediaserver/config}/bazarr:/config
+      - ${MEDIA_ROOT:-/srv/media}/media:/data/media
+    mem_limit: ${MEM_BAZARR:-512m}
+
+  unpackerr:
+    image: ${UNPACKERR_IMAGE:-golift/unpackerr:latest}
+    container_name: unpackerr
+    logging: *logging
+    restart: ${RESTART_POLICY:-unless-stopped}
+    security_opt:
+      - no-new-privileges:true
+    user: ${PUID:-1000}:${PGID:-1000}
+    environment:
+      TZ: ${TZ:-UTC}
+      UN_SONARR_0_URL: http://sonarr:8989
+      UN_SONARR_0_API_KEY: ${SONARR_API_KEY:-}
+      UN_RADARR_0_URL: http://radarr:7878
+      UN_RADARR_0_API_KEY: ${RADARR_API_KEY:-}
+    volumes:
+      - ${MEDIA_ROOT:-/srv/media}/torrents:/data/torrents
+    mem_limit: ${MEM_UNPACKERR:-256m}
+
+  # ---- Requests -------------------------------------------------------------------------------
+  seerr:
+    image: ${SEERR_IMAGE:-ghcr.io/seerr-team/seerr:latest}
+    container_name: seerr
+    logging: *logging
+    init: true
+    restart: ${RESTART_POLICY:-unless-stopped}
+    ports:
+      - 127.0.0.1:5055:5055
+    environment:
+      TZ: ${TZ:-UTC}
+      PORT: "5055"
+    volumes:
+      - ${CONFIG_ROOT:-/srv/mediaserver/config}/seerr:/app/config
+    healthcheck:
+      test: wget --no-verbose --tries=1 --spider http://localhost:5055/api/v1/settings/public || exit 1
+      start_period: 20s
+      timeout: 3s
+      interval: 15s
+      retries: 3
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: ${MEM_SEERR:-512m}
+
+  # ---- Playback -------------------------------------------------------------------------------
+  plex:
+    <<: *common
+    image: ${PLEX_IMAGE:-lscr.io/linuxserver/plex:latest}
+    container_name: plex
+    logging: *logging
+    environment:
+      <<: *common-env
+      VERSION: ${PLEX_VERSION:-docker}
+      PLEX_CLAIM: ${PLEX_CLAIM:-}
+      # Address Plex advertises to clients: the LAN IP only. Do NOT add https://plex.<domain>:443 here: Chromecasts and
+      # TV apps use their own DNS (not your local DNS server), cannot resolve that name and fail with "unable to play".
+      # Browsers can still use https://plex.<domain> through nginx; apps and casting use the LAN address.
+      ADVERTISE_IP: ${PLEX_ADVERTISE_IP:-http://${LAN_IP:-192.168.1.50}:32400}
+    devices:
+      - ${PLEX_DRI_DEVICE:-/dev/dri}:/dev/dri
+    group_add:
+      - "${VIDEO_GID:-44}"
+      - "${RENDER_GID:-992}"
+    ports:
+      - ${LAN_IP:-192.168.1.50}:32400:32400
+      - 127.0.0.1:32400:32400   # nginx upstream on this host
+    volumes:
+      - ${CONFIG_ROOT:-/srv/mediaserver/config}/plex:/config
+      - ${MEDIA_ROOT:-/srv/media}/media:/data/media:ro
+    mem_limit: ${MEM_PLEX:-2g}
+
+  tautulli:
+    <<: *common
+    image: ${TAUTULLI_IMAGE:-lscr.io/linuxserver/tautulli:latest}
+    container_name: tautulli
+    logging: *logging
+    ports:
+      - 127.0.0.1:8181:8181
+    volumes:
+      - ${CONFIG_ROOT:-/srv/mediaserver/config}/tautulli:/config
+    mem_limit: ${MEM_TAUTULLI:-256m}
+
+secrets:
+  openvpn_user:
+    file: ${VPN_DIR:-/srv/mediaserver/vpn}/${VPN_USER_FILE:-openvpn_user}
+  openvpn_password:
+    file: ${VPN_DIR:-/srv/mediaserver/vpn}/${VPN_PASSWORD_FILE:-openvpn_password}

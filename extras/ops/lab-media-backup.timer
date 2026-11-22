@@ -1,0 +1,10 @@
+[Unit]
+Description=Mediaserver settings backup, daily 
+
+[Timer]
+OnCalendar=*-*-* 03:40:00
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target

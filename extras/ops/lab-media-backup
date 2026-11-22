@@ -1,0 +1,254 @@
+#!/usr/bin/env python3
+"""lab-media-backup: daily backup of the mediaserver stack settings on the server (2026-11-22).
+
+What goes in (one root-only archive, /var/backups/mediaserver-config-<date>_<time>.tar.gz, newest 7 kept):
+  * every app's config folder (settings, API keys, qBittorrent/SABnzbd settings, Plex preferences) without caches, logs and Plex metadata;
+  * every SQLite database as a CONSISTENT snapshot made with SQLite's backup API (a plain copy of a live database plus its -wal file is not
+    restorable), taken as the owner of the files (uid 1000) so the apps never see a root-owned -wal/-shm file;
+  * the stack's compose.yaml and its env file (needed to rebuild; the archive is secret-bearing, so it is mode 0600 in a 0700 directory).
+The archive is verified (fully read, every database snapshot opened and quick_check-ed) before it replaces anything. Metrics for Prometheus
+(textfile): lab_media_config_backup_success / _success_timestamp_seconds / _bytes / _databases (timestamp = last SUCCESS). The names are unique on purpose:
+reusing the metric names of another textfile with different HELP text makes node exporter drop that file's series.
+Same disk as the media tree: this protects against a bad update or a deleted setting, not against losing the disk (offsite copy: see README).
+  lab-media-backup                 run a backup now
+  lab-media-backup --list          list archives
+  lab-media-backup --restore-test  extract the newest archive into a temp dir, quick_check every database, check the files, delete the temp dir
+"""
+import json, os, pathlib, sqlite3, sys, tarfile, tempfile, time, shutil, subprocess, glob
+
+ENV = os.environ.get
+SRC = ENV("LAB_MEDIA_BACKUP_SRC", "/srv/mediaserver/config")
+STACK = ENV("LAB_MEDIA_BACKUP_STACK", "/srv/mediaserver/stack")
+# A SUBFOLDER on purpose: other tools may treat the newest /var/backups/*.tar.gz as "the" system backup, and a nightly archive in the shared folder
+# would then hide a dead system backup.
+DEST = ENV("LAB_MEDIA_BACKUP_DEST", "/var/backups/mediaserver")
+METRICS = ENV("LAB_MEDIA_BACKUP_METRICS", "/var/lib/prometheus/node-exporter/lab_media_config_backup.prom")
+STATE = ENV("LAB_MEDIA_BACKUP_STATE", "/var/lib/lab-media-backup/state.json")
+STAGE_PARENT = ENV("LAB_MEDIA_BACKUP_STAGE", "/var/lib/lab-media-backup")
+RUN_AS = ENV("LAB_MEDIA_BACKUP_RUN_AS", "mediaserver")          # the user that owns the config files (name, not id); empty = run the snapshot in this process (tests)
+KEEP = int(ENV("LAB_MEDIA_BACKUP_KEEP", "7"))
+PREFIX = "mediaserver-config-"
+STACK_FILES = ("compose.yaml", ".env")                       # the env file is the real one: it holds the API keys needed to rebuild
+PLEX_SKIP = ("Cache", "Media", "Metadata", "Codecs", "Logs", "Crash Reports", "Drivers", "Updates")
+PLEX_ROOT = "plex/Library/Application Support/Plex Media Server"
+DB_EXT = (".db", ".sqlite", ".sqlite3")
+SKIP_DB = ("logs.db",)                                        # regenerable logs of the *arr apps
+SKIPPED_LINKS = []                                            # symlinks in the config tree are not followed or archived; the count is reported
+UNVERIFIABLE = ("tokenizer", "collat")                     # Plex uses custom SQLite extensions the python module does not have
+
+
+def is_cache(rel):
+    return rel.startswith(PLEX_ROOT + "/") and rel[len(PLEX_ROOT) + 1:].split("/")[0] in PLEX_SKIP
+
+
+def is_db_file(rel):
+    base = os.path.basename(rel)
+    return base.endswith(DB_EXT) and base not in SKIP_DB and not is_cache(rel)
+
+
+def is_db_sidecar(rel):
+    b = os.path.basename(rel)
+    for suf in ("-wal", "-shm", "-journal"):
+        if b.endswith(suf) and b[:-len(suf)].endswith(DB_EXT): return True
+    return False
+
+
+def skip_in_tar(rel, is_dir, is_reg):
+    """True = leave out of the plain file tree (caches, logs, sockets, and the live databases that are stored as snapshots instead)."""
+    if is_cache(rel): return True
+    if not is_dir and not is_reg: return True                # sockets, fifos, symlinks (counted by the caller)
+    parts = rel.split("/")
+    if "MediaCover" in parts or "Backups" in parts: return True        # artwork the apps re-download; the apps' own backup zips
+    if rel == "recyclarr/resources" or rel.startswith("recyclarr/resources/"): return True   # the cloned TRaSH guide repository
+    if "logs" in parts[:-1] or (is_dir and parts[-1] == "logs"): return True
+    if not is_dir and (rel.endswith(".log") or ".log." in os.path.basename(rel)): return True
+    if not is_dir and (is_db_file(rel) or is_db_sidecar(rel) or os.path.basename(rel) in SKIP_DB or os.path.basename(rel).startswith("logs.db")): return True
+    return False
+
+
+def snapshot_dbs(src, stage):
+    """Runs as the file owner. Returns (count, [errors])."""
+    n, errs = 0, []
+    for root, dirs, files in os.walk(src):
+        rel_root = os.path.relpath(root, src)
+        dirs[:] = [d for d in dirs if not is_cache(os.path.normpath(os.path.join(rel_root, d)))]
+        for f in files:
+            rel = os.path.normpath(os.path.join(rel_root, f))
+            if not is_db_file(rel): continue
+            out = os.path.join(stage, rel); os.makedirs(os.path.dirname(out), mode=0o700, exist_ok=True)
+            try:
+                s = sqlite3.connect(os.path.join(src, rel), timeout=30)
+                d = sqlite3.connect(out)
+                with d: s.backup(d)
+                d.execute("PRAGMA journal_mode=DELETE")       # the snapshot is one self-contained file: no -wal/-shm next to it
+                s.close(); d.close(); n += 1
+            except Exception as e:
+                errs.append("%s: %s" % (rel, e.__class__.__name__))
+    return n, errs
+
+
+def check_db(path):
+    """quick_check of a snapshot. Returns None when fine / not verifiable, or a short reason."""
+    c = None
+    try:
+        c = sqlite3.connect(pathlib.Path(path).resolve().as_uri() + "?mode=ro", uri=True)     # as_uri escapes ?, # and %
+        r = c.execute("PRAGMA quick_check").fetchone()[0]
+        return None if r == "ok" else "quick_check: " + str(r)[:60]
+    except Exception as e:
+        msg = str(e).lower()
+        return None if any(u in msg for u in UNVERIFIABLE) else "open: " + e.__class__.__name__
+    finally:
+        if c is not None: c.close()
+
+
+def write_metrics(ok, ts, nbytes, ndb):
+    text = ("# HELP lab_media_config_backup_success 1 when the last run of the mediaserver settings backup succeeded.\n# TYPE lab_media_config_backup_success gauge\n"
+            "lab_media_config_backup_success %d\n"
+            "# HELP lab_media_config_backup_success_timestamp_seconds Time of the newest good archive (unix seconds).\n# TYPE lab_media_config_backup_success_timestamp_seconds gauge\n"
+            "lab_media_config_backup_success_timestamp_seconds %d\n"
+            "# HELP lab_media_config_backup_bytes Size of the newest good archive.\n# TYPE lab_media_config_backup_bytes gauge\n"
+            "lab_media_config_backup_bytes %d\n"
+            "# HELP lab_media_config_backup_databases Databases in the newest good archive.\n# TYPE lab_media_config_backup_databases gauge\n"
+            "lab_media_config_backup_databases %d\n") % (1 if ok else 0, ts, nbytes, ndb)
+    tmp = METRICS + ".tmp"
+    with open(tmp, "w") as f: f.write(text)
+    os.chmod(tmp, 0o644); os.replace(tmp, METRICS)
+
+
+def load_state():
+    try:
+        with open(STATE) as f: return json.load(f)
+    except Exception: return {}
+
+
+def save_state(st):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w") as f: json.dump(st, f)
+    os.replace(tmp, STATE)
+
+
+def build_archive(out_tmp, stage, db_count):
+    """Write the archive. Returns number of members."""
+    members = 0
+    SKIPPED_LINKS.clear()
+    with tarfile.open(out_tmp, "w:gz") as tf:
+        tf.add(SRC, arcname="config", recursive=False)                    # directories are stored too, with their owner and mode:
+        for root, dirs, files in os.walk(SRC):                            # a restore must give the apps (uid 1000) their own folders back
+            rel_root = os.path.relpath(root, SRC)
+            keep = []
+            for d in dirs:
+                rel = os.path.normpath(os.path.join(rel_root, d)); p = os.path.join(root, d)
+                if os.path.islink(p): SKIPPED_LINKS.append(rel); continue
+                if skip_in_tar(rel, True, True): continue
+                keep.append(d); tf.add(p, arcname="config/" + rel, recursive=False); members += 1
+            dirs[:] = keep
+            for f in files:
+                p = os.path.join(root, f); rel = os.path.normpath(os.path.join(rel_root, f))
+                if os.path.islink(p): SKIPPED_LINKS.append(rel); continue
+                if skip_in_tar(rel, False, os.path.isfile(p)): continue
+                tf.add(p, arcname="config/" + rel, recursive=False); members += 1
+        for root, dirs, files in os.walk(stage):
+            for f in files:
+                p = os.path.join(root, f); rel = os.path.relpath(p, stage)
+                if not is_db_file(rel): continue                 # only the snapshots themselves
+                tf.add(p, arcname="config/" + rel, recursive=False); members += 1
+        for name in STACK_FILES:
+            p = os.path.join(STACK, name)
+            if os.path.isfile(p):
+                tf.add(p, arcname="stack/" + ("env" if name.startswith(".") else name), recursive=False); members += 1
+    return members
+
+
+def verify_archive(path, expect_dbs):
+    """Read every byte, then open every database snapshot. Returns list of problems."""
+    probs = []
+    tmp = tempfile.mkdtemp(prefix="lmb-verify-", dir=STAGE_PARENT)
+    try:
+        os.chmod(tmp, 0o700)
+        with tarfile.open(path, "r:gz") as tf:
+            names = tf.getnames()
+            tf.extractall(tmp, filter="data")
+        if not any(n == "stack/compose.yaml" for n in names): probs.append("compose.yaml missing")
+        dbs = [os.path.join(r, f) for r, _, fs in os.walk(os.path.join(tmp, "config")) for f in fs if is_db_file(os.path.relpath(os.path.join(r, f), os.path.join(tmp, "config")))]
+        if len(dbs) < expect_dbs: probs.append("only %d of %d databases in the archive" % (len(dbs), expect_dbs))
+        for d in dbs:
+            why = check_db(d)
+            if why: probs.append("%s %s" % (os.path.relpath(d, tmp), why))
+    except Exception as e:
+        probs.append("read: " + e.__class__.__name__)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return probs
+
+
+def run_backup():
+    os.umask(0o077)
+    os.makedirs(DEST, mode=0o700, exist_ok=True); os.chmod(DEST, 0o700)
+    os.makedirs(STAGE_PARENT, mode=0o700, exist_ok=True)
+    for junk in glob.glob(os.path.join(DEST, "." + PREFIX + "*.tmp")): os.remove(junk)                  # leftovers of a killed run (database copies!)
+    for junk in glob.glob(os.path.join(STAGE_PARENT, "stage-*")) + glob.glob(os.path.join(STAGE_PARENT, "lmb-verify-*")): shutil.rmtree(junk, ignore_errors=True)
+    st = load_state(); now = int(time.time())
+    problems, nbytes, ndb = [], 0, 0
+    stage = tempfile.mkdtemp(prefix="stage-", dir=STAGE_PARENT)
+    tmp_out = os.path.join(DEST, ".%s%d.tmp" % (PREFIX, now))
+    try:
+        if not os.path.isdir(SRC): raise RuntimeError("config folder missing")
+        if RUN_AS:
+            import pwd
+            u = pwd.getpwnam(RUN_AS); os.chown(stage, u.pw_uid, u.pw_gid)
+            r = subprocess.run(["runuser", "-u", RUN_AS, "--", "/usr/bin/python3", "-I", os.path.abspath(__file__), "--snapshot", SRC, stage],
+                               capture_output=True, text=True, timeout=600)
+            if r.returncode != 0: raise RuntimeError("snapshot step failed: " + (r.stderr.strip().splitlines() or ["?"])[-1][:80])
+            out = json.loads(r.stdout.strip().splitlines()[-1]); ndb, errs = out["n"], out["errors"]
+        else:
+            ndb, errs = snapshot_dbs(SRC, stage)
+        problems += errs
+        if ndb == 0: problems.append("no database found")
+        for r_, _, fs in os.walk(stage):
+            for f in fs:
+                why = check_db(os.path.join(r_, f))
+                if why: problems.append("%s %s" % (f, why))
+        if not problems:
+            build_archive(tmp_out, stage, ndb)
+            problems += verify_archive(tmp_out, ndb)
+        if not problems:
+            final = os.path.join(DEST, "%s%s.tar.gz" % (PREFIX, time.strftime("%F_%H%M", time.localtime(now))))
+            os.chmod(tmp_out, 0o600); os.replace(tmp_out, final)
+            nbytes = os.path.getsize(final)
+            for old in sorted(glob.glob(os.path.join(DEST, PREFIX + "*.tar.gz")))[:-KEEP]: os.remove(old)
+    except Exception as e:
+        problems.append("%s: %s" % (e.__class__.__name__, str(e)[:80]))
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+        if os.path.exists(tmp_out): os.remove(tmp_out)
+    ok = not problems
+    if ok: st.update({"ts": now, "bytes": nbytes, "dbs": ndb})
+    save_state(st)
+    write_metrics(ok, int(st.get("ts", 0)), int(st.get("bytes", 0)), int(st.get("dbs", 0)))
+    print(("backup ok: %s dbs, %d bytes%s" % (ndb, nbytes, (", %d symlink(s) not archived" % len(SKIPPED_LINKS)) if SKIPPED_LINKS else "")) if ok
+          else "backup FAILED: " + "; ".join(problems[:5]))
+    return 0 if ok else 1
+
+
+def restore_test():
+    files = sorted(glob.glob(os.path.join(DEST, PREFIX + "*.tar.gz")))
+    if not files: print("no archive"); return 1
+    probs = verify_archive(files[-1], 1)
+    print("restore test of %s: %s" % (os.path.basename(files[-1]), "OK" if not probs else "PROBLEMS: " + "; ".join(probs[:5])))
+    return 0 if not probs else 1
+
+
+def main(argv):
+    if argv[:1] == ["--snapshot"]:
+        n, errs = snapshot_dbs(argv[1], argv[2]); print(json.dumps({"n": n, "errors": errs})); return 0
+    if argv[:1] == ["--list"]:
+        for f in sorted(glob.glob(os.path.join(DEST, PREFIX + "*.tar.gz"))): print("%8d %s" % (os.path.getsize(f), os.path.basename(f)))
+        return 0
+    if argv[:1] == ["--restore-test"]: return restore_test()
+    if argv: print(__doc__); return 2
+    return run_backup()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
