@@ -5,7 +5,7 @@
 # Keys: read from the apps' own config.xml and written to ~/mediaserver/config/recyclarr/secrets.yml (mode 0600). They are never put on a command line,
 # in the environment or in a log. Config: recyclarr.yml next to this script (copied to the config folder).
 # Existing movies/series keep their profile: Recyclarr only creates/updates the TRaSH profiles and formats. Switch items in the Radarr/Sonarr UI
-# (Mass Editor) or change Seerr's default profile when you want to use them. Quality SIZE limits do change for all profiles right away.
+# (Mass Editor) or change Seerr's default profile when you want to use them. Radarr's quality SIZE limits do change for all profiles right away (Sonarr's are set by hand, not synced).
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 CFG=${CONFIG_ROOT:-$HOME/mediaserver/config}/recyclarr

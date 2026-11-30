@@ -109,7 +109,7 @@ services:
     environment:
       TZ: ${TZ:-UTC}
       LOG_LEVEL: ${FLARESOLVERR_LOG_LEVEL:-info}
-    mem_limit: ${MEM_FLARESOLVERR:-512m}
+    mem_limit: ${MEM_FLARESOLVERR:-1g}
     # Internal only: Prowlarr uses http://flaresolverr:8191
 
   # ---- Library managers -----------------------------------------------------------------------

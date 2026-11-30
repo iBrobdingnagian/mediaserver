@@ -1,4 +1,4 @@
-# Recyclarr (TRaSH Guides) for the mediaserver stack. Syncs quality profiles, custom formats and quality sizes into Radarr and Sonarr.
+# Recyclarr (TRaSH Guides) for the mediaserver stack. Syncs quality profiles and custom formats into Radarr and Sonarr, and quality sizes into Radarr only (Sonarr's sizes are set by hand, see below).
 # Run with scripts/recyclarr-sync.sh (use --preview first). Keys come from secrets.yml next to this file (mode 0600, written by the script).
 # Schema v8: one trash_id per quality profile plus custom format groups. Ids come from recyclarr/config-templates (hd-bluray-web.yml, web-1080p.yml).
 # Verify ids with:  recyclarr-sync.sh list quality-profiles radarr   (an unknown id only warns).
@@ -24,8 +24,9 @@ sonarr:
   series:
     base_url: http://sonarr:8989
     api_key: !secret sonarr_api_key
-    quality_definition:
-      type: series
+    # No quality_definition here on purpose (2026-11-30): Sonarr's 720p/1080p size limits are set by hand to
+    # 5-40 MB per minute (TRaSH has no maximum; episodes came in at 4-5 GB and filled the 234 GB disk).
+    # Adding "quality_definition: type: series" back would reset them on the next sync.
     quality_profiles:
       - trash_id: 72dae194fc92bf828f32cde7744e51a1   # WEB-1080p
         reset_unmatched_scores:
