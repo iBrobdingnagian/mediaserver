@@ -159,7 +159,7 @@ flowchart LR
 ## Requirements
 
 - A Linux server with Docker Engine + the Compose plugin (v2). 4 cores / 8 GB RAM is plenty (memory limits are set per container).
-- A VPN account with an **OpenVPN** configuration file (`.ovpn`) and user name/password. (gluetun supports named providers too: see `VPN_SERVICE_PROVIDER` and the [gluetun wiki](https://github.com/qdm12/gluetun-wiki).)
+- A VPN account from a provider gluetun knows (default `VPN_SERVICE_PROVIDER=protonvpn`) with OpenVPN user name/password. gluetun picks a random server from its built-in list on every (re)connect and moves to another one when the health check fails. Filters such as `VPN_SERVER_COUNTRIES`: see the [gluetun wiki](https://github.com/qdm12/gluetun-wiki). A single custom `.ovpn` also works but needs a compose edit and gives no failover (gluetun uses only its first `remote`).
 - Disk space for the library (one filesystem for `MEDIA_ROOT`).
 - Optional: a domain + a reverse proxy with a wildcard certificate; a Plex account (Plex Pass only for hardware transcoding); a Usenet provider and/or torrent indexers.
 
@@ -180,7 +180,6 @@ sudo MEDIA_ROOT=/srv/media CONFIG_ROOT=/srv/mediaserver/config PUID=1000 PGID=10
 
 ```bash
 sudo install -d -m 700 /srv/mediaserver/vpn
-sudo install -m 600 your-provider.ovpn /srv/mediaserver/vpn/client.ovpn
 printf '%s' 'YOUR_VPN_USER'     | sudo tee /srv/mediaserver/vpn/openvpn_user     >/dev/null
 printf '%s' 'YOUR_VPN_PASSWORD' | sudo tee /srv/mediaserver/vpn/openvpn_password >/dev/null
 sudo chmod 600 /srv/mediaserver/vpn/openvpn_*
@@ -229,7 +228,7 @@ All variables are optional; defaults are in `docker-compose.yml` and listed in [
 | Storage | `MEDIA_ROOT` (one filesystem), `CONFIG_ROOT` |
 | Images | one `*_IMAGE` per app, for example `RADARR_IMAGE=lscr.io/linuxserver/radarr:5.14.0` to pin a version |
 | Resources | one `MEM_*` limit per app; `LOG_MAX_SIZE`, `LOG_MAX_FILE` (log rotation) |
-| VPN | `VPN_DIR`, `VPN_CONFIG_FILE`, `VPN_USER_FILE`, `VPN_PASSWORD_FILE`, `VPN_SERVICE_PROVIDER`, `VPN_TYPE` |
+| VPN | `VPN_DIR`, `VPN_USER_FILE`, `VPN_PASSWORD_FILE`, `VPN_SERVICE_PROVIDER`, `VPN_TYPE`, `VPN_SERVER_COUNTRIES`, `VPN_SECURE_CORE_ONLY`, `VPN_PORT` |
 | Plex | `PLEX_CLAIM`, `PLEX_VERSION`, `PLEX_ADVERTISE_IP`, `PLEX_DRI_DEVICE`, `VIDEO_GID`, `RENDER_GID` |
 | Keys | `RADARR_API_KEY`, `SONARR_API_KEY` (for Unpackerr) |
 

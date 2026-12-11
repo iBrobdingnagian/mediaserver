@@ -42,10 +42,17 @@ services:
       - /dev/net/tun:/dev/net/tun
     environment:
       TZ: ${TZ:-UTC}
-      # Custom OpenVPN: your provider's .ovpn file (mounted below) plus the user name and password as secrets.
-      VPN_SERVICE_PROVIDER: ${VPN_SERVICE_PROVIDER:-custom}
+      # gluetun's built-in server list for your provider (names and filters: gluetun wiki). Every (re)connect picks a random
+      # matching server, and when the health check fails gluetun reconnects by itself, so one dead server does not stop downloads.
+      # Use a single .ovpn instead: VPN_SERVICE_PROVIDER=custom plus OPENVPN_CUSTOM_CONFIG and a volume for the file
+      # (gluetun then uses only the file's first `remote`, so there is no failover).
+      VPN_SERVICE_PROVIDER: ${VPN_SERVICE_PROVIDER:-protonvpn}
       VPN_TYPE: ${VPN_TYPE:-openvpn}
-      OPENVPN_CUSTOM_CONFIG: /gluetun/client.ovpn   # fixed path inside the container; the host file is VPN_CONFIG_FILE
+      SERVER_COUNTRIES: ${VPN_SERVER_COUNTRIES:-}
+      SECURE_CORE_ONLY: ${VPN_SECURE_CORE_ONLY:-off}   # ProtonVPN only
+      OPENVPN_PROTOCOL: udp
+      OPENVPN_ENDPOINT_PORT: ${VPN_PORT:-}              # empty = the provider's default port
+      HEALTH_RESTART_VPN: "on"
       # Replies to the LAN bypass the tunnel so the web UIs stay reachable; everything else goes through it (kill switch).
       FIREWALL_OUTBOUND_SUBNETS: ${LAN_SUBNET:-192.168.1.0/24}
       FIREWALL_INPUT_PORTS: "8080"   # qBittorrent UI, in from the local docker network
@@ -53,8 +60,6 @@ services:
     secrets:
       - openvpn_user
       - openvpn_password
-    volumes:
-      - ${VPN_DIR:-/srv/mediaserver/vpn}/${VPN_CONFIG_FILE:-client.ovpn}:/gluetun/client.ovpn:ro
 
   qbittorrent:
     <<: *common
@@ -109,7 +114,7 @@ services:
     environment:
       TZ: ${TZ:-UTC}
       LOG_LEVEL: ${FLARESOLVERR_LOG_LEVEL:-info}
-    mem_limit: ${MEM_FLARESOLVERR:-1g}
+    mem_limit: ${MEM_FLARESOLVERR:-2g}
     # Internal only: Prowlarr uses http://flaresolverr:8191
 
   # ---- Library managers -----------------------------------------------------------------------

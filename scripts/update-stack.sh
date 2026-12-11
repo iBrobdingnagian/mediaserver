@@ -6,7 +6,8 @@
 #   --rollback D  put back the images recorded in backup folder D (e.g. ~/mediaserver/backups/20261122-210000)
 #   --prune       after a good update, delete the old images (cannot be undone; rollback needs them)
 #   --force       update even if someone is watching Plex right now
-# Nothing is pruned automatically, so the previous images stay available for a rollback.
+# This script prunes only with --prune. lab-docker-prune (weekly, Sunday) removes untagged images but keeps every image named in
+# an update backup of the last 14 days, so a rollback works for two weeks after an update.
 set -euo pipefail
 
 STACK=${STACK_DIR:-$HOME/mediaserver/stack}
@@ -28,6 +29,9 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+# Shared with lab-docker-prune (weekly): it skips its run while this lock is held, so no image cleanup overlaps an update or rollback.
+mkdir -p "$BACKUPS"; exec 9>>"$BACKUPS/.images.lock"
+flock -w 600 9 || { echo "another update, rollback or the weekly image cleanup holds $BACKUPS/.images.lock; try again later"; exit 1; }
 
 services() { "${DC[@]}" config --services | sort; }
 image_ids() {  # "service image-id image-reference" of every running container (the reference, e.g. lscr.io/...:latest, is what a rollback re-tags)

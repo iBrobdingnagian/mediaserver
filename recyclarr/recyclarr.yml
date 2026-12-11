@@ -1,4 +1,4 @@
-# Recyclarr (TRaSH Guides) for the mediaserver stack. Syncs quality profiles and custom formats into Radarr and Sonarr, and quality sizes into Radarr only (Sonarr's sizes are set by hand, see below).
+# Recyclarr (TRaSH Guides) for the mediaserver stack. Syncs quality profiles and custom formats into Radarr and Sonarr. Quality sizes are set by hand in both (see below).
 # Run with scripts/recyclarr-sync.sh (use --preview first). Keys come from secrets.yml next to this file (mode 0600, written by the script).
 # Schema v8: one trash_id per quality profile plus custom format groups. Ids come from recyclarr/config-templates (hd-bluray-web.yml, web-1080p.yml).
 # Verify ids with:  recyclarr-sync.sh list quality-profiles radarr   (an unknown id only warns).
@@ -9,8 +9,10 @@ radarr:
   movies:
     base_url: http://radarr:7878
     api_key: !secret radarr_api_key
-    quality_definition:
-      type: movie
+    # No quality_definition here on purpose (2026-12-11), same as Sonarr: WEBDL-1080p and WEBRip-1080p have a minimum of
+    # 8 MB per minute, set by hand (TRaSH default 12.5). At 12.5 the well-seeded small x265 releases (about 0.9 GB for a
+    # 80-minute film, hundreds of seeders) were rejected while a 1-seeder release was grabbed and stalled.
+    # Adding "quality_definition: type: movie" back would reset the sizes on the next sync.
     quality_profiles:
       - trash_id: d1d67249d3890e49bc12e275d989a7e9   # HD Bluray + WEB (1080p)
         reset_unmatched_scores:
